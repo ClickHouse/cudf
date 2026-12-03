@@ -790,6 +790,7 @@ add_library(
   src/groupby/streaming_groupby/impl.cu
   src/groupby/streaming_groupby/insert.cu
   src/groupby/streaming_groupby/insert_nested.cu
+  src/groupby/streaming_groupby/insert_packed.cu
   src/groupby/streaming_groupby/merge.cu
   src/groupby/streaming_groupby/warp_aggregate.cu
   src/hash/md5_hash.cu

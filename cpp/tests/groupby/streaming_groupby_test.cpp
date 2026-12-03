@@ -34,6 +34,7 @@
 #include <cmath>
 #include <cstddef>
 #include <limits>
+#include <string>
 #include <thread>
 #include <tuple>
 #include <unordered_set>
@@ -56,7 +57,8 @@ void sort_and_compare(std::unique_ptr<cudf::table>& lhs_keys,
   EXPECT_EQ(lhs_keys->num_rows(), rhs_keys->num_rows());
   auto const lhs_sorted_keys = cudf::gather(lhs_keys->view(), *lhs_order);
   auto const rhs_sorted_keys = cudf::gather(rhs_keys->view(), *rhs_order);
-  CUDF_TEST_EXPECT_TABLES_EQUAL(lhs_sorted_keys->view(), rhs_sorted_keys->view());
+  // Where null keys are excluded, either side may keep a null mask of no nulls.
+  CUDF_TEST_EXPECT_TABLES_EQUIVALENT(lhs_sorted_keys->view(), rhs_sorted_keys->view());
 
   ASSERT_EQ(lhs_results.size(), rhs_results.size());
   for (size_t r = 0; r < lhs_results.size(); ++r) {
@@ -2099,4 +2101,130 @@ TEST_F(StreamingGroupbyTest, DenseAggregationsNullableFlatAndNestedKeys)
           cudf::table_view{{expected_key_view}},
           {expected_sum, expected_min, expected_max, expected_count});
   }
+}
+
+namespace {
+
+/// `rows` keys of `cardinality` values, negative ones too, starting at `seed`; with `with_nulls`,
+/// every seventh one null.
+template <typename T>
+cudf::test::fixed_width_column_wrapper<T> make_packed_test_keys(int rows,
+                                                                int cardinality,
+                                                                int seed,
+                                                                bool with_nulls)
+{
+  std::vector<T> data(rows);
+  std::vector<bool> valid(rows);
+  for (int i = 0; i < rows; ++i) {
+    data[i]  = static_cast<T>((i * 7 + seed) % cardinality - cardinality / 2);
+    valid[i] = !with_nulls || (i + seed) % 7 != 0;
+  }
+  return cudf::test::fixed_width_column_wrapper<T>(data.begin(), data.end(), valid.begin());
+}
+
+cudf::test::fixed_width_column_wrapper<int32_t> make_packed_test_values(int rows)
+{
+  std::vector<int32_t> data(rows);
+  for (int i = 0; i < rows; ++i) {
+    data[i] = i % 13;
+  }
+  return cudf::test::fixed_width_column_wrapper<int32_t>(data.begin(), data.end());
+}
+
+std::vector<cudf::groupby::streaming_aggregation_request> sum_and_count_req(cudf::size_type col_idx)
+{
+  std::vector<cudf::groupby::streaming_aggregation_request> reqs;
+  reqs.push_back(make_req(col_idx, cudf::make_sum_aggregation<cudf::groupby_aggregation>()));
+  reqs.push_back(make_req(col_idx, cudf::make_count_aggregation<cudf::groupby_aggregation>()));
+  return reqs;
+}
+
+}  // namespace
+
+// Keys of several narrow columns pack into one integer, with a null bit per column where nulls
+// are keys. The last batch is sliced, so its columns and null masks start at an offset.
+TEST_F(StreamingGroupbyTest, PackedKeysOfSeveralColumns)
+{
+  for (auto const null_handling : {cudf::null_policy::EXCLUDE, cudf::null_policy::INCLUDE}) {
+    for (auto const with_nulls : {false, true}) {
+      SCOPED_TRACE(std::string{null_handling == cudf::null_policy::INCLUDE ? "INCLUDE" : "EXCLUDE"} +
+                   (with_nulls ? " with nulls" : " without nulls"));
+      constexpr int rows = 1000;
+      std::vector<cudf::test::fixed_width_column_wrapper<int8_t>> keys8;
+      std::vector<cudf::test::fixed_width_column_wrapper<uint16_t>> keys16;
+      std::vector<cudf::test::fixed_width_column_wrapper<int32_t>> keys32;
+      std::vector<cudf::test::fixed_width_column_wrapper<int32_t>> values;
+      for (int b = 0; b < 3; ++b) {
+        keys8.push_back(make_packed_test_keys<int8_t>(rows, 5, b, with_nulls));
+        keys16.push_back(make_packed_test_keys<uint16_t>(rows, 7, 3 * b, false));
+        keys32.push_back(make_packed_test_keys<int32_t>(rows, 11, 5 * b, with_nulls));
+        values.push_back(make_packed_test_values(rows));
+      }
+      std::vector<cudf::table_view> batches;
+      for (int b = 0; b < 3; ++b) {
+        batches.push_back(cudf::table_view{{keys8[b], keys16[b], keys32[b], values[b]}});
+      }
+      batches[2] = cudf::slice(batches[2], {37, rows}).front();
+
+      std::vector<cudf::size_type> const key_indices{0, 1, 2};
+      auto const reqs = sum_and_count_req(3);
+      cudf::groupby::streaming_groupby streaming_agg(
+        key_indices, reqs, DEFAULT_MAX_DISTINCT_KEYS, null_handling);
+      for (auto const& batch : batches) {
+        streaming_agg.aggregate(batch);
+      }
+      auto [keys, results] = streaming_agg.finalize();
+      verify_against_groupby(keys, results, batches, key_indices, reqs, null_handling);
+    }
+  }
+}
+
+// 64 bits of keys pack where nulls are excluded; with a null bit too they do not, and the general
+// path groups them. Both agree with the hash groupby, also on the extremes of the type.
+TEST_F(StreamingGroupbyTest, PackedKeysOfSixtyFourBits)
+{
+  auto constexpr min = std::numeric_limits<int64_t>::min();
+  auto constexpr max = std::numeric_limits<int64_t>::max();
+  std::vector<int64_t> const data1{min, -1, 0, max, -1, 1};
+  std::vector<bool> const valid1{true, true, true, true, true, false};
+  cudf::test::fixed_width_column_wrapper<int64_t> keys1(data1.begin(), data1.end(), valid1.begin());
+  cudf::test::fixed_width_column_wrapper<int32_t> vals1{1, 2, 3, 4, 5, 6};
+  std::vector<int64_t> const data2{max, 0, min, 7};
+  std::vector<bool> const valid2{true, true, true, false};
+  cudf::test::fixed_width_column_wrapper<int64_t> keys2(data2.begin(), data2.end(), valid2.begin());
+  cudf::test::fixed_width_column_wrapper<int32_t> vals2{10, 20, 30, 40};
+  std::vector<cudf::table_view> const batches{cudf::table_view{{keys1, vals1}},
+                                              cudf::table_view{{keys2, vals2}}};
+
+  for (auto const null_handling : {cudf::null_policy::EXCLUDE, cudf::null_policy::INCLUDE}) {
+    auto const reqs = sum_and_count_req(1);
+    cudf::groupby::streaming_groupby streaming_agg(
+      KEY_COL, reqs, DEFAULT_MAX_DISTINCT_KEYS, null_handling);
+    for (auto const& batch : batches) {
+      streaming_agg.aggregate(batch);
+    }
+    auto [keys, results] = streaming_agg.finalize();
+    EXPECT_EQ(keys->num_rows(), null_handling == cudf::null_policy::INCLUDE ? 5 : 4);
+    verify_against_groupby(keys, results, batches, KEY_COL, reqs, null_handling);
+  }
+}
+
+// A boolean key is true in any nonzero byte, so all those bytes are one group.
+TEST_F(StreamingGroupbyTest, PackedBooleanKeysOfAnyNonzeroByte)
+{
+  cudf::test::fixed_width_column_wrapper<int8_t> bytes{0, 1, 2, -1, 0, 5};
+  cudf::column_view const bytes_view = bytes;
+  cudf::column_view const keys{
+    cudf::data_type{cudf::type_id::BOOL8}, bytes_view.size(), bytes_view.head(), nullptr, 0};
+  cudf::test::fixed_width_column_wrapper<int32_t> vals{1, 10, 100, 1000, 10000, 100000};
+
+  auto reqs = single_agg_req(1, cudf::make_sum_aggregation<cudf::groupby_aggregation>());
+  cudf::groupby::streaming_groupby streaming_agg(KEY_COL, reqs, DEFAULT_MAX_DISTINCT_KEYS);
+  streaming_agg.aggregate(cudf::table_view{{keys, vals}});
+  auto [result_keys, results] = streaming_agg.finalize();
+
+  ASSERT_EQ(result_keys->num_rows(), 2);
+  auto sums = cudf::test::to_host<int64_t>(results[0].results[0]->view()).first;
+  std::sort(sums.begin(), sums.end());
+  EXPECT_EQ(sums, (std::vector<int64_t>{10001, 101110}));
 }

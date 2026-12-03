@@ -153,6 +153,7 @@ void streaming_groupby::impl::initialize(table_view const& data, cuda::stream_re
     key_cols.push_back(data.column(idx));
   }
   _has_nested_keys = cudf::detail::has_nested_columns(table_view{key_cols});
+  _has_packed_keys = can_pack_keys(table_view{key_cols}, _null_handling);
 
   std::vector<std::unique_ptr<column>> empty_key_cols;
   empty_key_cols.reserve(key_cols.size());
@@ -243,9 +244,14 @@ void streaming_groupby::impl::initialize(table_view const& data, cuda::stream_re
     CUDF_EXPECTS(found, "Internal error: request's first simple agg not found.");
   }
 
-  // Companion vector: one compacted batch ID per dense group.
-  _key_batch_ids = std::make_unique<cuda::device_buffer<size_type>>(
-    stream, mr.get_output_mr(), _max_distinct_keys, cuda::no_init);
+  // Companion vector: one compacted batch ID per dense group, or with packed keys, its packed key.
+  if (_has_packed_keys) {
+    _packed_keys = std::make_unique<cuda::device_buffer<cuda::std::uint64_t>>(
+      stream, mr.get_output_mr(), _max_distinct_keys, cuda::no_init);
+  } else {
+    _key_batch_ids = std::make_unique<cuda::device_buffer<size_type>>(
+      stream, mr.get_output_mr(), _max_distinct_keys, cuda::no_init);
+  }
 
   _initialized = true;
 }
@@ -520,6 +526,7 @@ streaming_groupby::impl::do_finalize_and_release(cuda::stream_ref stream, cudf::
 cuda::device_buffer<size_type> streaming_groupby::impl::probe_and_insert(
   table_view const& batch_keys, bool use_partials, cuda::stream_ref stream)
 {
+  if (_has_packed_keys) { return probe_and_insert_packed(batch_keys, use_partials, stream); }
   if (_has_nested_keys) { return probe_and_insert_impl<true>(batch_keys, use_partials, stream); }
   return probe_and_insert_impl<false>(batch_keys, use_partials, stream);
 }
@@ -575,6 +582,7 @@ streaming_groupby::do_finalize_and_release(cuda::stream_ref stream, cudf::memory
   auto state = std::move(_impl);
   state->_key_set.reset();
   state->_key_batch_ids.reset();
+  state->_packed_keys.reset();
   state->_preprocessed_batches.clear();
   // Finalization reads these columns asynchronously. Rebind before enqueueing any
   // copies so destruction is stream-ordered even if finalization throws.

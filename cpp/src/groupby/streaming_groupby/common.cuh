@@ -257,6 +257,10 @@ struct streaming_groupby::impl {
   std::atomic<size_type> _distinct_keys{0};
   bool _has_nullable_keys{false};
   bool _has_nested_keys{false};
+  /// Whether every key packs into one 64-bit integer, see `can_pack_keys`.
+  bool _has_packed_keys{false};
+  /// With packed keys: the packed key of each dense ID, sized to max_distinct_keys.
+  std::unique_ptr<cuda::device_buffer<cuda::std::uint64_t>> _packed_keys;
 
   // -- Compacted batch storage --
   std::vector<std::unique_ptr<table>> _compacted_batches;
@@ -267,7 +271,7 @@ struct streaming_groupby::impl {
   /// no batches produced any groups (e.g. first batch empty or fully null-excluded).
   std::unique_ptr<table> _empty_key_schema;
 
-  /// Companion vector indexed by dense ID, sized to max_distinct_keys.
+  /// Without packed keys: companion vector indexed by dense ID, sized to max_distinct_keys.
   /// Each entry identifies the compacted batch containing this dense ID.
   std::unique_ptr<cuda::device_buffer<size_type>> _key_batch_ids;
 
@@ -348,6 +352,18 @@ struct streaming_groupby::impl {
   cuda::device_buffer<size_type> probe_and_insert_impl(table_view const& batch_keys,
                                                        bool use_partials,
                                                        cuda::stream_ref stream);
+
+  /*
+   * Whether rows of `keys` are grouped by their keys packed into one 64-bit integer: keys of
+   * integers, booleans, timestamps, durations and 32/64-bit decimals, of at most 64 bits together
+   * with a null bit per column where nulls are keys.  Defined in insert_packed.cu.
+   */
+  [[nodiscard]] static bool can_pack_keys(table_view const& keys, null_policy null_handling);
+
+  /// probe_and_insert of packed keys.  Defined in insert_packed.cu.
+  cuda::device_buffer<size_type> probe_and_insert_packed(table_view const& batch_keys,
+                                                         bool use_partials,
+                                                         cuda::stream_ref stream);
 
   void do_aggregate(table_view const& data, cuda::stream_ref stream);
 
