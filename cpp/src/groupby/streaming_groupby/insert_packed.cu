@@ -17,6 +17,7 @@
 #include "common.cuh"
 
 #include <cudf/detail/gather.hpp>
+#include <cudf/hashing/detail/default_hash.cuh>
 #include <cudf/table/table_view.hpp>
 #include <cudf/utilities/bit.hpp>
 #include <cudf/utilities/error.hpp>
@@ -119,17 +120,6 @@ struct packed_key_fn {
   }
 };
 
-/// The finalizer of MurmurHash3, whose low bits depend on all the bits of the key.
-__device__ inline hash_value_type hash_packed_key(cuda::std::uint64_t key) noexcept
-{
-  key ^= key >> 33;
-  key *= 0xff51afd7ed558ccdULL;
-  key ^= key >> 33;
-  key *= 0xc4ceb9fe1a85ec53ULL;
-  key ^= key >> 33;
-  return static_cast<hash_value_type>(key);
-}
-
 /// As `insert_fn`, of packed keys.
 struct packed_insert_fn {
   detail::hash::hash_set_ref set;
@@ -151,8 +141,8 @@ struct packed_insert_fn {
                                                  : packed_keys[stored]);
     };
     size_type representative{};
-    auto const slot =
-      set.insert(max_distinct_keys + row, hash_packed_key(key), equal, representative).first;
+    auto const hash = cudf::hashing::detail::default_hash<cuda::std::uint64_t>{}(key);
+    auto const slot = set.insert(max_distinct_keys + row, hash, equal, representative).first;
     target_indices[row] = cuda::std::bit_cast<size_type>(slot);
   }
 };
