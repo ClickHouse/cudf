@@ -22,7 +22,6 @@ from cudf_polars.engine.hardware_binding import (
 )
 from cudf_polars.utils.config import (
     UNSPECIFIED,
-    DynamicPlanningOptions,
     MaxConcurrentIOTasks,
     MemoryResourceConfig,
     Unspecified,
@@ -33,6 +32,7 @@ if TYPE_CHECKING:
 
     from cudf_polars.quent import QuentConfig
     from cudf_polars.utils.config import (
+        DynamicPlanningOptions,
         JoinFilterPushdownOptions,
         ParquetOptions,
     )
@@ -46,10 +46,6 @@ __all__: list[str] = [
 
 def _parse_remote_io_backend(value: str) -> kvikio.RemoteIOBackend:
     return kvikio.RemoteIOBackend[value.upper()]
-
-
-def _parse_reactor_dispatch(value: str) -> kvikio.RemoteReactorDispatch:
-    return kvikio.RemoteReactorDispatch[value.upper()]
 
 
 def _opt(
@@ -145,7 +141,7 @@ class StreamingOptions:
     num_streaming_threads
         Threads used to execute coroutines.
         Env: ``RAPIDSMPF_NUM_STREAMING_THREADS``.
-        Default: ``1``.
+        Default: ``4``.
         Category: rapidsmpf.
     num_streams
         CUDA streams for concurrent GPU execution.
@@ -176,7 +172,8 @@ class StreamingOptions:
     pinned_memory
         Enable pinned host memory.
         Env: ``RAPIDSMPF_PINNED_MEMORY``.
-        Default: ``True``.
+        Default: ``True`` if the system supports pinned memory resources,
+        otherwise ``False``.
         Category: rapidsmpf.
     pinned_initial_pool_size
         Initial pinned memory pool size (bytes).
@@ -267,12 +264,6 @@ class StreamingOptions:
         Env: ``CUDF_POLARS__EXECUTOR__KVIKIO_REACTOR_COUNT``.
         Default: ``24``.
         Category: executor.
-    kvikio_reactor_dispatch
-        How sub-ranges of one read are distributed across reactor threads under
-        the ``MULTI_POLL`` remote I/O backend.
-        Env: ``CUDF_POLARS__EXECUTOR__KVIKIO_REACTOR_DISPATCH``.
-        Default: ``kvikio.RemoteReactorDispatch.PER_CHUNK``.
-        Category: executor.
     kvikio_request_ceiling
         Maximum number of concurrent in-flight requests across all reactor
         threads under the ``MULTI_POLL`` remote I/O backend. 0 means unlimited.
@@ -292,6 +283,12 @@ class StreamingOptions:
         Env: ``CUDF_POLARS__EXECUTOR__FALLBACK_MODE``.
         Default: ``"warn"``.
         Category: executor.
+    rank_local_cpu_compute
+        When to evaluate operations on the CPU with Polars (``"never"``,
+        ``"on_oom"``, ``"always"``).
+        Env: ``CUDF_POLARS__EXECUTOR__RANK_LOCAL_CPU_COMPUTE``.
+        Default: ``"never"``.
+        Category: executor.
     max_rows_per_partition
         Maximum rows per partition.
         Env: ``CUDF_POLARS__EXECUTOR__MAX_ROWS_PER_PARTITION``.
@@ -308,10 +305,12 @@ class StreamingOptions:
         Default: auto.
         Category: executor.
     dynamic_planning
-        Dynamic planning config, dict or
-        :class:`~cudf_polars.utils.config.DynamicPlanningOptions`. ``None`` disables.
-        Env: ``CUDF_POLARS__EXECUTOR__DYNAMIC_PLANNING``.
-        Default: enabled.
+        Runtime planning config, dict or
+        :class:`~cudf_polars.utils.config.DynamicPlanningOptions`.
+        ``from_dict`` treats ``None`` as unspecified, as for other fields.
+        Env: ``CUDF_POLARS__EXECUTOR__DYNAMIC_PLANNING__SAMPLE_BYTE_COUNT``
+        and ``CUDF_POLARS__EXECUTOR__DYNAMIC_PLANNING__INFER_ORDERING``.
+        Default: auto.
         Category: executor.
     join_filter_pushdown
         Config for join filter pushdown optimizations, dict or
@@ -437,11 +436,6 @@ class StreamingOptions:
     kvikio_reactor_count: int | Unspecified = _opt(
         "executor", "CUDF_POLARS__EXECUTOR__KVIKIO_REACTOR_COUNT", int
     )
-    kvikio_reactor_dispatch: kvikio.RemoteReactorDispatch | Unspecified = _opt(
-        "executor",
-        "CUDF_POLARS__EXECUTOR__KVIKIO_REACTOR_DISPATCH",
-        _parse_reactor_dispatch,
-    )
     kvikio_request_ceiling: int | Unspecified = _opt(
         "executor", "CUDF_POLARS__EXECUTOR__KVIKIO_REQUEST_CEILING", int
     )
@@ -453,6 +447,9 @@ class StreamingOptions:
     fallback_mode: str | Unspecified = _opt(
         "executor", "CUDF_POLARS__EXECUTOR__FALLBACK_MODE"
     )
+    rank_local_cpu_compute: str | Unspecified = _opt(
+        "executor", "CUDF_POLARS__EXECUTOR__RANK_LOCAL_CPU_COMPUTE"
+    )
     max_rows_per_partition: int | Unspecified = _opt(
         "executor", "CUDF_POLARS__EXECUTOR__MAX_ROWS_PER_PARTITION", int
     )
@@ -462,11 +459,11 @@ class StreamingOptions:
     target_partition_size: int | Unspecified = _opt(
         "executor", "CUDF_POLARS__EXECUTOR__TARGET_PARTITION_SIZE", int
     )
-    dynamic_planning: dict[str, Any] | DynamicPlanningOptions | None | Unspecified = (
+    dynamic_planning: dict[str, Any] | DynamicPlanningOptions | Unspecified | None = (
         _opt("executor")
     )
     join_filter_pushdown: (
-        dict[str, Any] | JoinFilterPushdownOptions | None | Unspecified
+        dict[str, Any] | JoinFilterPushdownOptions | Unspecified | None
     ) = _opt("executor")
     sink_to_directory: bool | Unspecified = _opt(
         "executor", "CUDF_POLARS__EXECUTOR__SINK_TO_DIRECTORY", parse_boolean
@@ -474,7 +471,7 @@ class StreamingOptions:
     parallel_sink_batches: bool | Unspecified = _opt(
         "executor", "CUDF_POLARS__EXECUTOR__PARALLEL_SINK_BATCHES", parse_boolean
     )
-    quent_context: QuentConfig | None | Unspecified = _opt(
+    quent_context: QuentConfig | Unspecified | None = _opt(
         "executor",
     )
 
@@ -618,20 +615,6 @@ class StreamingOptions:
             v = getattr(args, attr, None)
             return UNSPECIFIED if v is None else v
 
-        # dynamic_planning is a BooleanOptionalAction with default=None, so
-        # dyn is True only when --dynamic-planning was passed explicitly,
-        # False only for --no-dynamic-planning, and None when absent.
-        # An explicit True must be preserved (not UNSPECIFIED), otherwise an
-        # env var disabling dynamic planning would silently override it.
-        dyn = getattr(args, "dynamic_planning", None)
-        dynamic_planning: Any = (
-            UNSPECIFIED
-            if dyn is None
-            else None
-            if dyn is False
-            else DynamicPlanningOptions()
-        )
-
         # target_partition_size: canonical dest from _add_cli_args; fall back to
         # "blocksize" for legacy benchmark scripts that predate this module.
         target_partition_size = (
@@ -649,7 +632,6 @@ class StreamingOptions:
         }
         special_cased = {
             "target_partition_size": target_partition_size,
-            "dynamic_planning": dynamic_planning,
         }
         kwargs: dict[str, Any] = {
             f.name: special_cased.get(
@@ -690,7 +672,7 @@ class StreamingOptions:
             type=int,
             help=textwrap.dedent("""\
                 Number of threads used to execute coroutines. Must be > 0.
-                Env: RAPIDSMPF_NUM_STREAMING_THREADS. Built-in default: 1."""),
+                Env: RAPIDSMPF_NUM_STREAMING_THREADS. Built-in default: 4."""),
         )
         g.add_argument(
             "--num-streams",
@@ -745,7 +727,7 @@ class StreamingOptions:
             action=argparse.BooleanOptionalAction,
             help=textwrap.dedent("""\
                 Enable pinned host memory if available on the system.
-                Env: RAPIDSMPF_PINNED_MEMORY. Default: true."""),
+                Env: RAPIDSMPF_PINNED_MEMORY. Default: true if supported."""),
         )
         g.add_argument(
             "--pinned-initial-pool-size",
@@ -877,6 +859,16 @@ class StreamingOptions:
                 Env: CUDF_POLARS__EXECUTOR__FALLBACK_MODE. Built-in default: warn."""),
         )
         g.add_argument(
+            "--rank-local-cpu-compute",
+            dest="rank_local_cpu_compute",
+            default=None,
+            type=str,
+            choices=["never", "on_oom", "always"],
+            help=textwrap.dedent("""\
+                When to evaluate operations on the CPU with Polars.
+                Env: CUDF_POLARS__EXECUTOR__RANK_LOCAL_CPU_COMPUTE. Built-in default: never."""),
+        )
+        g.add_argument(
             "--max-rows-per-partition",
             dest="max_rows_per_partition",
             default=None,
@@ -903,15 +895,6 @@ class StreamingOptions:
             help=textwrap.dedent("""\
                 Target IO partition size in bytes. 0 = auto.
                 Env: CUDF_POLARS__EXECUTOR__TARGET_PARTITION_SIZE. Built-in default: auto."""),
-        )
-        g.add_argument(
-            "--dynamic-planning",
-            dest="dynamic_planning",
-            default=None,
-            action=argparse.BooleanOptionalAction,
-            help=textwrap.dedent("""\
-                Enable dynamic planning. Use --no-dynamic-planning to disable.
-                Env: CUDF_POLARS__EXECUTOR__DYNAMIC_PLANNING. Built-in default: enabled."""),
         )
         g.add_argument(
             "--parquet-options",

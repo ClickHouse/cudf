@@ -199,6 +199,7 @@ class table_chunk {
    * @param net_memory_delta Estimated change in memory usage after the reservation
    * is granted and all work using the returned `table_chunk` has completed. See
    * `MemoryReserveOrWait::reserve_or_wait` for details.
+   * @param reservation_context Opaque telemetry context attached to the memory reservation request.
    * @return A new `table_chunk` that is available on device.
    *
    * @throws std::runtime_error If shutdown occurs before the reservation can be
@@ -209,7 +210,8 @@ class table_chunk {
   [[nodiscard]] coro::task<table_chunk> make_available(
     std::shared_ptr<rapidsmpf::streaming::Context> ctx,
     std::int64_t net_memory_delta =
-      rapidsmpf::streaming::MemoryReserveOrWait::missing_net_memory_delta);
+      rapidsmpf::streaming::MemoryReserveOrWait::missing_net_memory_delta,
+    rapidsmpf::ReservationContext reservation_context = {});
 
   /**
    * @brief Returns a view of the underlying table.
@@ -258,9 +260,6 @@ class table_chunk {
    *
    * @throws rapidsmpf::reservation_error If the total allocation size exceeds the
    * available reservation.
-   * @throws std::invalid_argument If this chunk's data resides on disk and
-   * `reservation` is also for disk memory. Disk-to-disk copies are not supported; use
-   * `move()` to keep the data on disk. An empty chunk copies no data and is not affected.
    */
   [[nodiscard]] table_chunk copy(rapidsmpf::MemoryReservation& reservation) const;
 

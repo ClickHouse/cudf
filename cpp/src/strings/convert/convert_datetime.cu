@@ -10,6 +10,7 @@
 #include <cudf/detail/iterator.cuh>
 #include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
+#include <cudf/detail/utilities/buffer_factories.hpp>
 #include <cudf/detail/utilities/vector_factories.hpp>
 #include <cudf/strings/convert/convert_datetime.hpp>
 #include <cudf/strings/detail/converters.hpp>
@@ -17,6 +18,7 @@
 #include <cudf/strings/detail/utilities.cuh>
 #include <cudf/strings/string_view.cuh>
 #include <cudf/strings/strings_column_view.hpp>
+#include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
@@ -26,8 +28,9 @@
 
 #include <rmm/device_uvector.hpp>
 
+#include <cuda/buffer>
 #include <cuda/iterator>
-#include <cuda/std/algorithm>
+#include <cuda/std/algorithm.min.h>
 #include <cuda/std/optional>
 #include <cuda/std/utility>
 #include <cuda/stream>
@@ -97,7 +100,7 @@ using specifier_map = std::map<char, int8_t>;
 
 struct format_compiler {
   std::string_view const format;
-  rmm::device_uvector<format_item> d_items;
+  cuda::device_buffer<format_item> d_items;
 
   // clang-format off
   // The specifiers are documented here (not all are supported):
@@ -111,7 +114,7 @@ struct format_compiler {
   format_compiler(std::string_view fmt,
                   cuda::stream_ref stream,
                   specifier_map extra_specifiers = {})
-    : format(fmt), d_items(0, stream)
+    : format(fmt), d_items(stream, cudf::get_current_device_resource_ref(), 0, cuda::no_init)
   {
     specifiers.insert(extra_specifiers.begin(), extra_specifiers.end());
     auto items  = cudf::detail::make_empty_host_vector<format_item>(format.length(), stream);
@@ -155,7 +158,7 @@ struct format_compiler {
 
     // copy format_items to device memory
     d_items =
-      cudf::detail::make_device_uvector(items, stream, cudf::get_current_device_resource_ref());
+      cudf::detail::make_device_buffer(items, stream, cudf::get_current_device_resource_ref());
   }
 
   device_span<format_item const> format_items() { return device_span<format_item const>(d_items); }
@@ -180,6 +183,30 @@ __device__ cuda::std::pair<int32_t, size_type> parse_int(char const* str, size_t
     value = (value * 10) + static_cast<int32_t>(chr - '0');
   }
   return cuda::std::make_pair(value, bytes + 1);
+}
+
+/**
+ * @brief Parse a year value which may include a leading '-' sign character.
+ *
+ * Years before 0001 are represented using astronomical year numbering
+ * where year 0 is 1 BC, year -1 is 2 BC, etc.
+ *
+ * @param str Beginning of characters to read.
+ * @param length Number of bytes available in str.
+ * @param digits Maximum number of digits to read after an optional sign.
+ * @return Year value and number of bytes consumed; 0 bytes consumed if no digits were found
+ */
+__device__ cuda::std::pair<int32_t, size_type> parse_year(char const* str,
+                                                          size_type length,
+                                                          size_type digits)
+{
+  auto const negative     = (length > 0) && (*str == '-');
+  auto const sign_size    = static_cast<size_type>(negative);
+  auto const bytes        = cuda::std::min(digits, length - sign_size);
+  auto const [year, left] = parse_int(str + sign_size, bytes);
+  auto const consumed     = bytes - left;
+  if (consumed <= 0) { return cuda::std::make_pair(0, 0); }
+  return cuda::std::make_pair(negative ? -year : year, consumed + sign_size);
 }
 
 /**
@@ -226,9 +253,9 @@ struct parse_datetime {
       // special logic for each specifier
       switch (item.value) {
         case 'Y': {
-          auto const [year, left] = parse_int(ptr, item.length);
-          timeparts.year          = static_cast<int16_t>(year);
-          bytes_read -= left;
+          auto const [year, consumed] = parse_year(ptr, length, item.length);
+          timeparts.year              = static_cast<int16_t>(year);
+          bytes_read                  = consumed;
           break;
         }
         case 'y': {
@@ -391,12 +418,11 @@ struct parse_datetime {
  * @brief Type-dispatch operator to convert timestamp strings to native fixed-width-type
  */
 struct dispatch_to_timestamps_fn {
-  template <typename T>
+  template <cudf::concepts::timestamp T>
   void operator()(column_device_view const& d_strings,
                   std::string_view format,
                   mutable_column_view& results_view,
                   cuda::stream_ref stream) const
-    requires(cudf::is_timestamp<T>())
   {
     format_compiler compiler(format, stream);
     parse_datetime<T> pfn{d_strings, compiler.format_items(), compiler.subsecond_precision()};
@@ -411,7 +437,6 @@ struct dispatch_to_timestamps_fn {
                   std::string_view,
                   mutable_column_view&,
                   cuda::stream_ref) const
-    requires(not cudf::is_timestamp<T>())
   {
     CUDF_FAIL("Only timestamps type are expected", std::invalid_argument);
   }
@@ -424,7 +449,7 @@ std::unique_ptr<cudf::column> to_timestamps(strings_column_view const& input,
                                             data_type timestamp_type,
                                             std::string_view format,
                                             cuda::stream_ref stream,
-                                            rmm::device_async_resource_ref mr)
+                                            cudf::memory_resources mr)
 {
   if (input.is_empty()) { return make_empty_column(timestamp_type); }
 
@@ -531,10 +556,10 @@ struct check_datetime_format {
       size_type bytes_read = item.length;
       switch (item.value) {
         case 'Y': {
-          auto const [year, left] = parse_int(ptr, item.length);
-          result                  = (left < item.length) && (year <= 9999);
-          dateparts.year          = static_cast<int16_t>(year);
-          bytes_read -= left;
+          auto const [year, consumed] = parse_year(ptr, length, item.length);
+          result                      = (consumed > 0) && (year <= 9999);
+          dateparts.year              = static_cast<int16_t>(year);
+          bytes_read                  = consumed;
           break;
         }
         case 'y': {
@@ -662,7 +687,7 @@ struct check_datetime_format {
 std::unique_ptr<cudf::column> is_timestamp(strings_column_view const& input,
                                            std::string_view const& format,
                                            cuda::stream_ref stream,
-                                           rmm::device_async_resource_ref mr)
+                                           cudf::memory_resources mr)
 {
   size_type strings_count = input.size();
   if (strings_count == 0) return make_empty_column(type_id::BOOL8);
@@ -698,7 +723,7 @@ std::unique_ptr<cudf::column> to_timestamps(strings_column_view const& input,
                                             data_type timestamp_type,
                                             std::string_view format,
                                             cuda::stream_ref stream,
-                                            rmm::device_async_resource_ref mr)
+                                            cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::to_timestamps(input, timestamp_type, format, stream, mr);
@@ -707,7 +732,7 @@ std::unique_ptr<cudf::column> to_timestamps(strings_column_view const& input,
 std::unique_ptr<cudf::column> is_timestamp(strings_column_view const& input,
                                            std::string_view format,
                                            cuda::stream_ref stream,
-                                           rmm::device_async_resource_ref mr)
+                                           cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::is_timestamp(input, format, stream, mr);
@@ -1089,13 +1114,12 @@ struct datetime_formatter_fn {
 //
 using strings_children = std::pair<std::unique_ptr<cudf::column>, rmm::device_uvector<char>>;
 struct dispatch_from_timestamps_fn {
-  template <typename T>
+  template <cudf::concepts::timestamp T>
   strings_children operator()(column_device_view const& d_timestamps,
                               column_device_view const& d_format_names,
                               device_span<format_item const> d_format_items,
                               cuda::stream_ref stream,
-                              rmm::device_async_resource_ref mr) const
-    requires(cudf::is_timestamp<T>())
+                              cudf::memory_resources mr) const
   {
     return make_strings_children(
       datetime_formatter_fn<T>{d_timestamps, d_format_names, d_format_items},
@@ -1106,7 +1130,7 @@ struct dispatch_from_timestamps_fn {
 
   template <typename T, typename... Args>
   strings_children operator()(Args&&...) const
-    requires(not cudf::is_timestamp<T>())
+    requires(not cudf::concepts::timestamp<T>)
   {
     CUDF_FAIL("Only timestamps type are expected", std::invalid_argument);
   }
@@ -1119,7 +1143,7 @@ std::unique_ptr<column> from_timestamps(column_view const& timestamps,
                                         std::string_view format,
                                         strings_column_view const& names,
                                         cuda::stream_ref stream,
-                                        rmm::device_async_resource_ref mr)
+                                        cudf::memory_resources mr)
 {
   if (timestamps.is_empty()) return make_empty_column(type_id::STRING);
 
@@ -1162,7 +1186,7 @@ std::unique_ptr<column> from_timestamps(column_view const& timestamps,
                                         std::string_view format,
                                         strings_column_view const& names,
                                         cuda::stream_ref stream,
-                                        rmm::device_async_resource_ref mr)
+                                        cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::from_timestamps(timestamps, format, names, stream, mr);

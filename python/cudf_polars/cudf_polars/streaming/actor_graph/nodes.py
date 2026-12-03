@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import asyncio
 from functools import partial
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 from cudf_streaming.channel_metadata import ChannelMetadata
 from cudf_streaming.table_chunk import (
@@ -19,23 +19,23 @@ from rapidsmpf.streaming.core.actor import define_actor
 from rapidsmpf.streaming.core.message import Message
 from rapidsmpf.streaming.core.spillable_messages import SpillableMessages
 
+from cudf_polars.dsl.cpu_evaluate import evaluate_ir
 from cudf_polars.dsl.ir import IR, Empty, HConcat
 from cudf_polars.streaming.actor_graph.dispatch import (
     generate_ir_sub_network,
     ir_context_for_node,
 )
 from cudf_polars.streaming.actor_graph.hconcat import build_hconcat_partitioning
+from cudf_polars.streaming.actor_graph.partitioning import maybe_remap_partitioning
 from cudf_polars.streaming.actor_graph.tracing import send_chunk
 from cudf_polars.streaming.actor_graph.utils import (
     ChannelManager,
     _leading_order_keys,
     chunk_to_frame,
     chunkwise_evaluate,
-    clear_local_ordering,
     empty_table_chunk,
     gather_in_task_group,
     make_spill_function,
-    maybe_remap_partitioning,
     process_children,
     recv_metadata,
     send_metadata,
@@ -46,7 +46,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     from cudf_streaming.channel_metadata import Partitioning
-    from rapidsmpf.communicator.communicator import Communicator
     from rapidsmpf.streaming.core.channel import Channel
     from rapidsmpf.streaming.core.context import Context
 
@@ -67,6 +66,8 @@ async def default_node_single(
     ir_context: IRExecutionContext,
     ch_out: Channel[TableChunk],
     ch_in: Channel[TableChunk],
+    *,
+    partitioning_callback: PartitioningCallback | None = None,
 ) -> None:
     """
     Single-channel default node for rapidsmpf.
@@ -83,6 +84,8 @@ async def default_node_single(
         The output Channel[TableChunk].
     ch_in
         The input Channel[TableChunk].
+    partitioning_callback
+        Optional builder for output partitioning metadata.
 
     Notes
     -----
@@ -92,18 +95,17 @@ async def default_node_single(
         context,
         chs_in=(ch_in,),
         chs_out=(ch_out,),
-        trace_ir=ir,
         ir_context=ir_context,
     ) as actor_scope:
         tracer = actor_scope.tracer
         ir_context = actor_scope.require_ir_context()
         # Recv metadata and prepare output metadata
         metadata_in = await recv_metadata(ch_in, context)
-        partitioning = maybe_remap_partitioning(
-            ir, metadata_in.partitioning, context=context
+        partitioning = (
+            partitioning_callback((metadata_in,), context)
+            if partitioning_callback is not None
+            else maybe_remap_partitioning(ir, metadata_in.partitioning, context=context)
         )
-        if not ir.preserves_output_order:
-            partitioning = clear_local_ordering(partitioning)
         metadata_out = ChannelMetadata(
             local_count=metadata_in.local_count,
             partitioning=partitioning,
@@ -156,7 +158,6 @@ async def default_node_multi(
         context,
         chs_in=chs_in,
         chs_out=(ch_out,),
-        trace_ir=ir,
         ir_context=ir_context,
     ) as actor_scope:
         tracer = actor_scope.tracer
@@ -211,7 +212,6 @@ async def default_node_multi(
                     # Store the new chunk (replacing previous if any)
                     ready_chunks[ch_idx] = TableChunk.from_message(msg, br=context.br())
                     chunk_count[ch_idx] += 1
-                del msg
 
             # If all channels finished, we're done
             if len(finished_channels) == n_children:
@@ -225,35 +225,33 @@ async def default_node_multi(
                     stream = ir_context.get_cuda_stream()
                     ready_chunks[ch_idx] = empty_table_chunk(child, context, stream)
 
+            chunks = [chunk for chunk in ready_chunks if chunk is not None]
+            assert len(chunks) == n_children
             # Ensure all table chunks are unspilled and available.
-            ready_chunks, extra = await make_table_chunks_available_or_wait(
+            available, extra = await make_table_chunks_available_or_wait(
                 context,
-                ready_chunks,
-                reserve_extra=sum(
-                    chunk.data_alloc_size()
-                    for chunk in cast("list[TableChunk]", ready_chunks)
-                ),
+                chunks,
+                reserve_extra=sum(chunk.data_alloc_size() for chunk in chunks),
                 net_memory_delta=0,
             )
+            ready_chunks[:] = available
             dfs = [
                 chunk_to_frame(
-                    cast("TableChunk", chunk),
+                    chunk,
                     child,
                     ordering_metadata=child_ordering_metadata,
                 )
                 for chunk, child, child_ordering_metadata in zip(
-                    ready_chunks,
+                    available,
                     ir.children,
                     child_ordering_metadatas,
                     strict=True,
                 )
             ]
+            del chunks, available
             with opaque_memory_usage(extra):
                 df = await ir_context.to_thread(
-                    ir.do_evaluate,
-                    *ir._non_child_args,
-                    *dfs,
-                    context=ir_context,
+                    evaluate_ir, ir, *dfs, context=ir_context
                 )
                 del dfs
             output_chunk = TableChunk.from_pylibcudf_table(
@@ -262,9 +260,9 @@ async def default_node_multi(
                 exclusive_view=True,
                 br=context.br(),
             )
+            del df
             await send_chunk(context, ch_out, output_chunk, seq_num, tracer=tracer)
             seq_num += 1
-            del df
 
         # Drain the output channel
         del ready_chunks
@@ -276,7 +274,6 @@ async def fanout_node_bounded(
     context: Context,
     ch_in: Channel[TableChunk],
     *chs_out: Channel[TableChunk],
-    trace_ir: IR,
     ir_context: IRExecutionContext,
 ) -> None:
     """
@@ -293,19 +290,15 @@ async def fanout_node_bounded(
         The input Channel[TableChunk].
     chs_out
         The output Channel[TableChunk]s.
-    trace_ir
-        The IR node to trace. Passed through to shutdown_on_error.
     ir_context
         The execution context for the IR node.
     """
     # TODO: Use rapidsmpf fanout node once available.
     # See: https://github.com/rapidsai/rapidsmpf/issues/560
-    # TODO: Use ir_context
     async with shutdown_on_error(
         context,
         chs_in=(ch_in,),
         chs_out=chs_out,
-        trace_ir=trace_ir,
         ir_context=ir_context,
     ):
         # Forward metadata to all outputs.
@@ -324,7 +317,6 @@ async def fanout_node_bounded(
                 net_memory_delta=0,
             )
             seq_num = msg.sequence_number
-            del msg
             for ch_out in chs_out:
                 await ch_out.send(
                     context,
@@ -348,7 +340,6 @@ async def fanout_node_unbounded(
     context: Context,
     ch_in: Channel[TableChunk],
     *chs_out: Channel[TableChunk],
-    trace_ir: IR,
     ir_context: IRExecutionContext,
 ) -> None:
     """
@@ -373,19 +364,15 @@ async def fanout_node_unbounded(
         The input Channel[TableChunk].
     chs_out
         The output Channel[TableChunk]s.
-    trace_ir
-        The IR node to trace. Passed through to shutdown_on_error.
     ir_context
         The execution context for the IR node.
     """
     # TODO: Use rapidsmpf fanout node once available.
     # See: https://github.com/rapidsai/rapidsmpf/issues/560
-    # TODO: Use ir_context
     async with shutdown_on_error(
         context,
         chs_in=(ch_in,),
         chs_out=chs_out,
-        trace_ir=trace_ir,
         ir_context=ir_context,
     ):
         # Forward metadata to all outputs.
@@ -432,7 +419,7 @@ async def fanout_node_unbounded(
                 """
                 if buffer_ids[idx]:
                     mid = buffer_ids[idx].pop(0)
-                    msg = output_buffers[idx].extract(mid=mid)
+                    msg: Message[TableChunk] = output_buffers[idx].extract(mid=mid)
                     await chs_out[idx].send(context, msg)
 
             async def drain_output(idx: int) -> None:
@@ -630,7 +617,6 @@ async def empty_node(
         context,
         chs_out=(ch_out,),
         ir_context=ir_context,
-        trace_ir=ir,
     ) as actor_scope:
         ir_context = actor_scope.require_ir_context()
         # Send metadata indicating a single empty chunk
@@ -648,6 +634,7 @@ async def empty_node(
         chunk = TableChunk.from_pylibcudf_table(
             df.table, df.stream, exclusive_view=True, br=context.br()
         )
+        del df
         await send_chunk(context, ch_out, chunk, 0, tracer=actor_scope.tracer)
 
         await ch_out.drain(context)
@@ -701,7 +688,6 @@ def generate_ir_sub_network_wrapper(
                 rec.state["context"],
                 channels[ir].reserve_output_slot(),
                 *[manager.reserve_input_slot() for _ in range(count)],
-                trace_ir=ir,
                 ir_context=ir_context,
             )
         else:  # "bounded"
@@ -709,7 +695,6 @@ def generate_ir_sub_network_wrapper(
                 rec.state["context"],
                 channels[ir].reserve_output_slot(),
                 *[manager.reserve_input_slot() for _ in range(count)],
-                trace_ir=ir,
                 ir_context=ir_context,
             )
         nodes[ir].append(fanout_node)
@@ -718,51 +703,8 @@ def generate_ir_sub_network_wrapper(
 
 
 @define_actor()
-async def metadata_feeder_node(
-    context: Context,
-    ir: IR,
-    ch_in: Channel[TableChunk],
-    ch_out: Channel[TableChunk],
-    metadata: ChannelMetadata,
-    ir_context: IRExecutionContext,
-) -> None:
-    """
-    Forward data with new metadata.
-
-    Parameters
-    ----------
-    context
-        The rapidsmpf context.
-    ir
-        The IR node (for tracing).
-    ch_in
-        The input channel to pull data from.
-    ch_out
-        The output channel to forward data to and add metadata to.
-    metadata
-        The metadata to add to the output channel.
-    ir_context
-        The execution context for the IR node.
-    """
-    # TODO: Use ir_context
-    async with shutdown_on_error(
-        context,
-        chs_in=(ch_in,),
-        chs_out=(ch_out,),
-        trace_ir=ir,
-        ir_context=ir_context,
-    ):
-        await send_metadata(ch_out, context, metadata)
-        while (msg := await ch_in.recv(context)) is not None:
-            await ch_out.send(context, msg)
-        await ch_out.drain(context)
-
-
-@define_actor()
 async def metadata_drain_node(
     context: Context,
-    comm: Communicator,
-    ir: IR,
     ir_context: IRExecutionContext,
     ch_in: Channel[TableChunk],
     ch_out: Any,
@@ -775,10 +717,6 @@ async def metadata_drain_node(
     ----------
     context
         The rapidsmpf context.
-    comm
-        The communicator.
-    ir
-        The IR node.
     ir_context
         The execution context for the IR node.
     ch_in
@@ -795,7 +733,6 @@ async def metadata_drain_node(
         chs_in=(ch_in,),
         chs_out=(ch_out,),
         ir_context=ir_context,
-        trace_ir=ir,
     ):
         # Drain metadata channel (we don't need it after this point)
         msg = await ch_in.recv_metadata(context)

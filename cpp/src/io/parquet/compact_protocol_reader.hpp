@@ -154,12 +154,15 @@ class CompactProtocolReader {
  public:
   // Generate Thrift structure parsing routines
   void read(SchemaElement* s);
-  void read(LogicalType* l);
+  void read(LogicalType* l, LogicalTypePayload* payload);
   void read(DecimalType* d);
   void read(TimeType* t);
   void read(TimeUnit* u);
   void read(TimestampType* t);
   void read(IntType* t);
+  void read(GeometryType* g);
+  void read(VariantType* v);
+  void read(GeographyType* g);
   void read(RowGroup* r);
   void read(ColumnChunk* c);
   void read(BloomFilterAlgorithm* bf);
@@ -251,6 +254,18 @@ void decode_footer_bytes(
  * @throws cudf::logic_error If the footer is truncated or corrupt within the struct
  */
 void decode_footer_and_init_schema(std::span<uint8_t const> footer_bytes, FileMetaData* metadata);
+
+/**
+ * @brief Initialize the schema of an already decoded `FileMetaData`
+ *
+ * Populates the schema tree (children, parent and max levels) and the column chunk schema indices.
+ * Must only be called on a `FileMetaData` whose schema has not yet been initialized.
+ *
+ * @param metadata Metadata to initialize
+ *
+ * @throws cudf::logic_error If the schema cannot be initialized
+ */
+void init_schema(FileMetaData* metadata);
 
 }  // namespace io::parquet::detail
 }  // namespace CUDF_EXPORT cudf

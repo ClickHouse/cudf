@@ -324,10 +324,10 @@ TEST_F(HybridScanMultifileTest, MaterializeStructs)
 
 TEST_F(HybridScanMultifileTest, SparseDictionaryEncodedPages)
 {
-  auto constexpr num_sources         = 2;
-  auto const [table, parquet_buffer] = create_parquet_with_stats<uint32_t, 1>();
-  auto const payload_table           = table->view().select({2});
-  auto parquet_buffers               = std::vector<std::vector<char>>(num_sources, parquet_buffer);
+  auto constexpr num_sources          = 2;
+  auto const& [table, parquet_buffer] = create_parquet_with_stats<uint32_t, 1>();
+  auto const payload_table            = table->view().select({2});
+  auto parquet_buffers                = std::vector<std::vector<char>>(num_sources, parquet_buffer);
 
   auto const source_info = build_source_info(parquet_buffers);
   auto const reader_options =
@@ -384,7 +384,7 @@ TEST_F(HybridScanMultifileTest, SparseDictionaryEncodedPages)
   EXPECT_EQ(expected_ranges, actual_ranges);
 
   auto page_data = fetch_multisource_device_data(inputs, page_ranges, stream, mr);
-  reader.setup_chunking_for_payload_columns(
+  reader.setup_chunking_for_payload_pages(
     0, 0, row_groups, row_mask, page_data.flat_spans, reader_options, stream, mr);
 
   ASSERT_TRUE(reader.has_next_table_chunk());
@@ -458,7 +458,7 @@ TEST_F(HybridScanMultifileTest, SparsePayloadEmptyAndAllPrunedPageData)
     auto false_scalar          = cudf::numeric_scalar<bool>{false};
     auto row_mask              = cudf::make_column_from_scalar(false_scalar, 0);
 
-    EXPECT_NO_THROW(reader->setup_chunking_for_payload_columns(
+    EXPECT_NO_THROW(reader->setup_chunking_for_payload_pages(
       0, 0, row_groups, row_mask->view(), empty_page_data, options, stream, mr));
     ASSERT_TRUE(reader->has_next_table_chunk());
     auto const result = reader->materialize_payload_columns_chunk(row_mask->view());
@@ -477,7 +477,7 @@ TEST_F(HybridScanMultifileTest, SparsePayloadEmptyAndAllPrunedPageData)
     auto const row_mask        = reader->build_all_true_row_mask(row_groups, stream, mr);
     auto const empty_page_data = std::vector<cudf::device_span<uint8_t const>>{};
 
-    EXPECT_THROW(reader->setup_chunking_for_payload_columns(
+    EXPECT_THROW(reader->setup_chunking_for_payload_pages(
                    0, 0, row_groups, row_mask->view(), empty_page_data, options, stream, mr),
                  cudf::logic_error);
   }
@@ -501,7 +501,7 @@ TEST_F(HybridScanMultifileTest, SparsePayloadEmptyAndAllPrunedPageData)
                             [](auto const& range) { return range.is_empty(); }));
     auto const all_pruned_page_data =
       std::vector<cudf::device_span<uint8_t const>>(page_ranges.first.size());
-    reader->setup_chunking_for_payload_columns(
+    reader->setup_chunking_for_payload_pages(
       0, 0, row_groups, row_mask->view(), all_pruned_page_data, options, stream, mr);
     ASSERT_TRUE(reader->has_next_table_chunk());
     auto const result = reader->materialize_payload_columns_chunk(row_mask->view());
@@ -515,11 +515,11 @@ TEST_F(HybridScanMultifileTest, SparsePayloadEmptyAndAllPrunedPageData)
 
 TEST_F(HybridScanMultifileTest, AllColumnsPreservesRequiredNullability)
 {
-  auto const [input_table, parquet_buffer] = create_parquet_with_stats<int64_t, 1>();
-  auto const parquet_buffers               = std::vector<std::vector<char>>{parquet_buffer};
-  auto const source_info                   = build_source_info(parquet_buffers);
-  auto const options                       = cudf::io::parquet_reader_options::builder().build();
-  auto inputs                              = multifile_inputs(source_info);
+  auto const& [input_table, parquet_buffer] = create_parquet_with_stats<int64_t, 1>();
+  auto const parquet_buffers                = std::vector<std::vector<char>>{parquet_buffer};
+  auto const source_info                    = build_source_info(parquet_buffers);
+  auto const options                        = cudf::io::parquet_reader_options::builder().build();
+  auto inputs                               = multifile_inputs(source_info);
   auto reader =
     cudf::io::parquet::experimental::hybrid_scan_multifile{inputs.footer_byte_spans, options};
 
@@ -547,8 +547,8 @@ TEST_F(HybridScanMultifileTest, MismatchedSchemaNullabilityDoesNotLeakIntoMetada
   // nullable. The output must be nullable, but the metadata handed back by the reader must keep
   // reporting the repetition types that were read from the file footers, both before and after
   // materialization.
-  auto const buffer_a = std::get<1>(create_parquet_with_stats<int64_t, 1>());
-  auto const buffer_b = std::get<1>(create_parquet_with_stats<int64_t, 1, true, true>(
+  auto const& buffer_a = std::get<1>(create_parquet_with_stats<int64_t, 1>());
+  auto const& buffer_b = std::get<1>(create_parquet_with_stats<int64_t, 1, true, true>(
     100, cudf::io::compression_type::AUTO, {"col2", "col0", "col1"}, {2, 0, 1}));
 
   auto const parquet_buffers = std::vector<std::vector<char>>{buffer_a, buffer_b};
@@ -612,8 +612,8 @@ TEST_F(HybridScanMultifileTest, ReadColumnsFromMismatchedSchemas)
   using T = cudf::timestamp_ms;
 
   // Create two sources with mismatched schemas
-  auto const buffer_a = std::get<1>(create_parquet_with_stats<T, 1>());
-  auto const buffer_b = std::get<1>(create_parquet_with_stats<T, 1>(
+  auto const& buffer_a = std::get<1>(create_parquet_with_stats<T, 1>());
+  auto const& buffer_b = std::get<1>(create_parquet_with_stats<T, 1>(
     100, cudf::io::compression_type::AUTO, {"col2", "col0", "col1"}, {2, 0, 1}));
 
   auto const parquet_buffers = std::vector<std::vector<char>>{buffer_a, buffer_b};

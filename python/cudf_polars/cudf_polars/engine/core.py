@@ -48,7 +48,7 @@ from cudf_polars.streaming.base import StatsCollector
 from cudf_polars.streaming.parallel import lower_ir_graph_with_node_map
 from cudf_polars.streaming.statistics import collect_statistics
 from cudf_polars.streaming.utils import _concat
-from cudf_polars.utils.config import get_total_device_memory
+from cudf_polars.utils.config import RankLocalCPUComputeMode, get_total_device_memory
 
 if TYPE_CHECKING:
     from collections.abc import Callable, MutableMapping
@@ -318,9 +318,8 @@ class StreamingEngine(pl.GPUEngine):
     environment variable to control the thread count. Under ``MULTI_POLL``,
     cudf-polars does not resolve a thread-pool size at all (kvikio itself may
     still honor ``KVIKIO_NTHREADS`` via its own deferred default); remote I/O
-    concurrency is instead controlled by the ``kvikio_reactor_count``,
-    ``kvikio_reactor_dispatch``, and ``kvikio_request_ceiling`` executor
-    options.
+    concurrency is instead controlled by the ``kvikio_reactor_count`` and
+    ``kvikio_request_ceiling`` executor options.
 
     Parameters
     ----------
@@ -465,7 +464,7 @@ class StreamingEngine(pl.GPUEngine):
         -------
         A :class:`kvikio.Summary` per rank, keyed by rank index and in rank
         order. A rank that is not counting is absent, so the result is empty
-        unless the ``statistics`` option is enabled.
+        unless the ``kvikio_statistics`` option is enabled.
 
         Examples
         --------
@@ -539,12 +538,6 @@ class StreamingEngine(pl.GPUEngine):
         existing_executor_options = self.config.get("executor_options", {})
         if not isinstance(existing_executor_options, dict):
             existing_executor_options = {}
-        existing_quent_context = existing_executor_options.get("quent_context")
-        if (
-            "quent_context" in executor_options
-            and executor_options["quent_context"] != existing_quent_context
-        ):
-            raise ValueError("quent_context cannot be changed during reset")
 
         _disallowed_exec = {"num_py_executors"} & executor_options.keys()
         if _disallowed_exec:
@@ -588,6 +581,27 @@ class StreamingEngine(pl.GPUEngine):
     def __exit__(self, *_: object) -> None:
         """Exit the context manager, calling :meth:`shutdown`."""
         self.shutdown()
+
+    def _set_quent(self, quent_context: QuentConfig | None) -> QuentConfig | None:
+        """
+        Replace this engine's Quent runtimes.
+
+        Closes any running Quent runtimes (on all ranks), then starts new ones for
+        ``quent_context`` unless it is ``None``.
+
+        Parameters
+        ----------
+        quent_context
+            Quent configuration to start, or ``None`` to only close.
+
+        Returns
+        -------
+        The effective Quent configuration, which may differ from
+        ``quent_context``, or ``None`` if Quent is disabled.
+        """
+        raise NotImplementedError(  # pragma: no cover
+            f"{type(self).__name__} does not implement _set_quent"
+        )
 
     def _run(self, func: Callable[..., T], *args: Any, **kwargs: Any) -> list[T]:
         """
@@ -693,9 +707,17 @@ def execute_ir_on_rank(
     except (MemoryError, BaseExceptionGroup) as e:
         if (mem_error := _find_memory_error(e)) is not None:
             target_partition_size = config_options.executor.target_partition_size
+            cpu_hint = (
+                ' Setting `rank_local_cpu_compute="on_oom"` may help if the error '
+                "comes from an operation that supports evaluation on the CPU."
+                if config_options.executor.rank_local_cpu_compute
+                == RankLocalCPUComputeMode.NEVER
+                else ""
+            )
             hint = (
                 f"Try lowering `target_partition_size` (current {target_partition_size}) "
                 f"and/or RAPIDSMPF_SPILL_DEVICE_LIMIT (default '80%') to reduce peak memory."
+                f"{cpu_hint}"
                 f"\nSee https://docs.nvidia.com/cudf/latest/cudf_polars/memory_errors/ "
                 f"for troubleshooting guidance."
                 f"\nOriginal error:\n{mem_error}"
@@ -869,7 +891,6 @@ def evaluate_on_rank(
     ir: IR,
     config_options: ConfigOptions[StreamingExecutor],
     *,
-    collect_metadata: bool = False,
     quent_query_worker_state: QuentQueryWorkerState | None = None,
     query_id: uuid.UUID,
 ) -> tuple[DataFrame, list[ChannelMetadata]]:
@@ -896,8 +917,6 @@ def evaluate_on_rank(
         Root of the **pre-lowered** IR graph.
     config_options
         Executor configuration forwarded from the client.
-    collect_metadata
-        Whether to collect channel metadata during execution.
     quent_query_worker_state
         The Quent query-worker state for this rank, or ``None`` when tracing is
         disabled.
@@ -986,7 +1005,11 @@ def _evaluate_on_rank(
         )
         quent_operator_map = build_quent_operator_map(ir, physical_op_by_id)
     ir_context = IRExecutionContext(
-        py_executor, get_cuda_stream=ctx.br().stream_pool.get_stream, query_id=query_id
+        py_executor,
+        get_cuda_stream=ctx.br().stream_pool.get_stream,
+        query_id=query_id,
+        rank_local_cpu_compute=config_options.executor.rank_local_cpu_compute,
+        statistics=ctx.statistics(),
     )
 
     prefetch_file_metadata = config_options.parquet_options.prefetch_file_metadata
@@ -999,7 +1022,7 @@ def _evaluate_on_rank(
         )
         attach_cached_parquet_metadata(ir, cached_parquet_info_map)
 
-    with ReserveOpIDs(ir, config_options) as collective_id_map:
+    with ReserveOpIDs(ir) as collective_id_map:
         return execute_ir_on_rank(
             ctx,
             comm,

@@ -67,6 +67,7 @@ __all__ = [
     "JoinFilterPushdownOptions",
     "MaxConcurrentIOTasks",
     "ParquetOptions",
+    "RankLocalCPUComputeMode",
     "RayContext",
     "SPMDContext",
     "StreamingExecutor",
@@ -217,6 +218,26 @@ class StreamingFallbackMode(enum.StrEnum):
     WARN = "warn"
     RAISE = "raise"
     SILENT = "silent"
+
+
+class RankLocalCPUComputeMode(enum.StrEnum):
+    """
+    When the streaming executor evaluates an operation on the CPU with Polars.
+
+    * ``RankLocalCPUComputeMode.NEVER`` : Always evaluate on the GPU.
+    * ``RankLocalCPUComputeMode.ON_OOM`` : Evaluate on the GPU. If that raises
+      ``MemoryError`` and the operation is supported, evaluate it again on the
+      CPU with Polars. If the memory reservation for an evaluation overbooks
+      the device memory limit, evaluate the supported operations on the CPU
+      without a GPU attempt. These reservations may overbook even when
+      ``allow_overbooking_by_default`` is off.
+    * ``RankLocalCPUComputeMode.ALWAYS`` : Evaluate every supported operation
+      on the CPU with Polars. Unsupported operations are evaluated on the GPU.
+    """
+
+    NEVER = "never"
+    ON_OOM = "on_oom"
+    ALWAYS = "always"
 
 
 class Cluster(enum.StrEnum):
@@ -372,22 +393,6 @@ def resolve_kvikio_reactor_count(executor_options: dict[str, Any]) -> int:
     )
 
 
-def resolve_kvikio_reactor_dispatch(
-    executor_options: dict[str, Any],
-) -> kvikio.RemoteReactorDispatch:
-    """Resolve the MULTI_POLL reactor dispatch policy, with env var fallback."""
-    value = executor_options.get(
-        "kvikio_reactor_dispatch",
-        os.environ.get(
-            "CUDF_POLARS__EXECUTOR__KVIKIO_REACTOR_DISPATCH",
-            os.environ.get("KVIKIO_REMOTE_IO_REACTOR_DISPATCH", "PER_CHUNK"),
-        ),
-    )
-    if isinstance(value, kvikio.RemoteReactorDispatch):
-        return value
-    return kvikio.RemoteReactorDispatch[str(value).upper()]
-
-
 def resolve_kvikio_request_ceiling(executor_options: dict[str, Any]) -> int:
     """Resolve the MULTI_POLL concurrent-request ceiling, with env var fallback."""
     return int(
@@ -440,10 +445,6 @@ def resolve_kvikio_executor_options(executor_options: dict[str, Any]) -> dict[st
         "kvikio_reactor_count", resolve_kvikio_reactor_count(executor_options)
     )
     executor_options.setdefault(
-        "kvikio_reactor_dispatch",
-        resolve_kvikio_reactor_dispatch(executor_options),
-    )
-    executor_options.setdefault(
         "kvikio_request_ceiling",
         resolve_kvikio_request_ceiling(executor_options),
     )
@@ -459,7 +460,6 @@ KVIKIO_CONFIGURABLE_PROPERTIES = (
     "task_size",
     "bounce_buffer_size",
     "remote_io_num_reactors",
-    "remote_io_reactor_dispatch",
     "remote_io_max_concurrent_requests",
     "num_threads",
 )
@@ -472,7 +472,6 @@ KVIKIO_CONFIGURABLE_PROPERTIES = (
 KVIKIO_REACTOR_POOL_PROPERTIES = frozenset(
     {
         "remote_io_num_reactors",
-        "remote_io_reactor_dispatch",
         "remote_io_max_concurrent_requests",
     }
 )
@@ -485,7 +484,6 @@ def configure_kvikio(
     task_size: int | None = None,
     bounce_buffer_bytes: int = 16 * 1024 * 1024,
     reactor_count: int = 24,
-    reactor_dispatch: kvikio.RemoteReactorDispatch = kvikio.RemoteReactorDispatch.PER_CHUNK,
     request_ceiling: int = 256,
 ) -> None:
     """
@@ -520,7 +518,6 @@ def configure_kvikio(
         # left unset in that case.
         reactor_settings = {
             "remote_io_num_reactors": reactor_count,
-            "remote_io_reactor_dispatch": reactor_dispatch,
             "remote_io_max_concurrent_requests": request_ceiling,
         }
     else:
@@ -757,21 +754,21 @@ class DynamicPlanningOptions:
     """
     Configuration for runtime planning decisions.
 
-    When enabled, the streaming executor may make selected planning decisions
+    The streaming executor makes selected planning decisions
     at runtime using metadata or sampled chunks.
 
-    To enable dynamic planning, pass a ``DynamicPlanningOptions`` instance
-    to ``StreamingExecutor(dynamic_planning=...)``. To disable it, pass
-    ``None`` (the default).
+    To tune dynamic planning, pass a ``DynamicPlanningOptions`` instance
+    to ``StreamingExecutor(dynamic_planning=...)``.
 
     These options can be configured via environment variables
     with the prefix ``CUDF_POLARS__EXECUTOR__DYNAMIC_PLANNING__``.
 
     Parameters
     ----------
-    sample_chunk_count
-        The maximum number of chunks to sample before making
-        dynamic-planning decisions. Default is 2.
+    sample_byte_count
+        The maximum number of bytes to sample before making
+        dynamic-planning decisions. The default of 0 uses
+        ``target_partition_size``.
     infer_ordering
         Whether to infer scan ordering from input metadata. Parquet scans use
         footer min/max statistics. For floating-point columns, this assumes row
@@ -782,9 +779,9 @@ class DynamicPlanningOptions:
 
     _env_prefix = "CUDF_POLARS__EXECUTOR__DYNAMIC_PLANNING"
 
-    sample_chunk_count: int = dataclasses.field(
+    sample_byte_count: int = dataclasses.field(
         default_factory=_make_default_factory(
-            f"{_env_prefix}__SAMPLE_CHUNK_COUNT", int, default=2
+            f"{_env_prefix}__SAMPLE_BYTE_COUNT", int, default=0
         )
     )
     infer_ordering: bool = dataclasses.field(
@@ -794,10 +791,10 @@ class DynamicPlanningOptions:
     )
 
     def __post_init__(self) -> None:  # noqa: D105
-        if not isinstance(self.sample_chunk_count, int):
-            raise TypeError("sample_chunk_count must be an int")
-        if self.sample_chunk_count < 1:
-            raise ValueError("sample_chunk_count must be at least 1")
+        if type(self.sample_byte_count) is not int:
+            raise TypeError("sample_byte_count must be an int if specified")
+        if self.sample_byte_count < 0:
+            raise ValueError("sample_byte_count must be at least 0")
         if not isinstance(self.infer_ordering, bool):
             raise TypeError("infer_ordering must be a bool")
 
@@ -1099,6 +1096,11 @@ class StreamingExecutor:
 
         This can be set using the ``CUDF_POLARS__EXECUTOR__FALLBACK_MODE``
         environment variable.
+    rank_local_cpu_compute
+        When to evaluate operations on the CPU with Polars instead of on the GPU.
+        ``RankLocalCPUComputeMode.NEVER`` by default. Only applies inside streaming
+        actors. This can be set using the
+        ``CUDF_POLARS__EXECUTOR__RANK_LOCAL_CPU_COMPUTE`` environment variable.
     max_rows_per_partition
         The maximum number of rows to process per partition. 1_000_000 by default.
         When the number of rows exceeds this value, the query will be split into
@@ -1134,8 +1136,8 @@ class StreamingExecutor:
         Enable only when all callbacks are safe to invoke concurrently across
         ranks. Disabled by default.
     dynamic_planning
-        Options controlling dynamic shuffle planning. See
-        :class:`~cudf_polars.utils.config.DynamicPlanningOptions` for more.
+        Runtime planning configuration, as a dict or
+        :class:`~cudf_polars.utils.config.DynamicPlanningOptions` instance.
     join_filter_pushdown
         Options controlling the logical join-domain prefilter rewrite. See
         :class:`~cudf_polars.utils.config.JoinFilterPushdownOptions` for
@@ -1221,15 +1223,6 @@ class StreamingExecutor:
         - ``executor_options`` passed to ``polars.GPUEngine``
         - the ``CUDF_POLARS__EXECUTOR__KVIKIO_REACTOR_COUNT`` environment variable
         - the ``KVIKIO_REMOTE_IO_NUM_REACTORS`` environment variable (lower precedence)
-    kvikio_reactor_dispatch
-        How sub-ranges of one read are distributed across reactor threads under
-        the ``MULTI_POLL`` remote I/O backend. Ignored when
-        ``kvikio_remote_io_backend`` is not ``MULTI_POLL``. Defaults to
-        ``kvikio.RemoteReactorDispatch.PER_CHUNK``. This can be set via
-
-        - ``executor_options`` passed to ``polars.GPUEngine``
-        - the ``CUDF_POLARS__EXECUTOR__KVIKIO_REACTOR_DISPATCH`` environment variable
-        - the ``KVIKIO_REMOTE_IO_REACTOR_DISPATCH`` environment variable (lower precedence)
     kvikio_request_ceiling
         Maximum number of concurrent in-flight requests across all reactor
         threads under the ``MULTI_POLL`` remote I/O backend. 0 means unlimited.
@@ -1272,6 +1265,13 @@ class StreamingExecutor:
             default=StreamingFallbackMode.WARN,
         )
     )
+    rank_local_cpu_compute: RankLocalCPUComputeMode = dataclasses.field(
+        default_factory=_make_default_factory(
+            f"{_env_prefix}__RANK_LOCAL_CPU_COMPUTE",
+            RankLocalCPUComputeMode.__call__,
+            default=RankLocalCPUComputeMode.NEVER,
+        )
+    )
     max_rows_per_partition: int = dataclasses.field(
         default_factory=_make_default_factory(
             f"{_env_prefix}__MAX_ROWS_PER_PARTITION", int, default=1_000_000
@@ -1302,7 +1302,7 @@ class StreamingExecutor:
             f"{_env_prefix}__PARALLEL_SINK_BATCHES", _bool_converter, default=False
         )
     )
-    dynamic_planning: DynamicPlanningOptions | None = dataclasses.field(
+    dynamic_planning: DynamicPlanningOptions = dataclasses.field(
         default_factory=DynamicPlanningOptions
     )
     join_filter_pushdown: JoinFilterPushdownOptions | None = dataclasses.field(
@@ -1345,9 +1345,6 @@ class StreamingExecutor:
     kvikio_reactor_count: int = dataclasses.field(
         default_factory=lambda: resolve_kvikio_reactor_count({})
     )
-    kvikio_reactor_dispatch: kvikio.RemoteReactorDispatch = dataclasses.field(
-        default_factory=lambda: resolve_kvikio_reactor_dispatch({})
-    )
     kvikio_request_ceiling: int = dataclasses.field(
         default_factory=lambda: resolve_kvikio_request_ceiling({})
     )
@@ -1371,6 +1368,11 @@ class StreamingExecutor:
         object.__setattr__(
             self, "fallback_mode", StreamingFallbackMode(self.fallback_mode)
         )
+        object.__setattr__(
+            self,
+            "rank_local_cpu_compute",
+            RankLocalCPUComputeMode(self.rank_local_cpu_compute),
+        )
         if (
             isinstance(self.target_partition_size, int)
             and self.target_partition_size < 1
@@ -1388,15 +1390,27 @@ class StreamingExecutor:
             )
         object.__setattr__(self, "cluster", Cluster(self.cluster))
 
-        # Handle dynamic_planning.
-        # Can be None, dict, or DynamicPlanningOptions
         if isinstance(self.dynamic_planning, dict):
             object.__setattr__(
                 self,
                 "dynamic_planning",
                 DynamicPlanningOptions(**self.dynamic_planning),
             )
-
+        elif not isinstance(self.dynamic_planning, DynamicPlanningOptions):
+            raise TypeError(
+                "dynamic_planning must be a DynamicPlanningOptions instance or dict, "
+                f"got {type(self.dynamic_planning).__name__}"
+            )
+        if (planning := self.dynamic_planning).sample_byte_count == 0 and isinstance(
+            self.target_partition_size, int
+        ):
+            object.__setattr__(
+                self,
+                "dynamic_planning",
+                dataclasses.replace(
+                    planning, sample_byte_count=self.target_partition_size
+                ),
+            )
         if isinstance(self.join_filter_pushdown, dict):
             object.__setattr__(
                 self,
@@ -1483,12 +1497,6 @@ class StreamingExecutor:
             raise TypeError("kvikio_reactor_count must be an int")
         if self.kvikio_reactor_count <= 0:
             raise ValueError("kvikio_reactor_count must be positive")
-        if not isinstance(self.kvikio_reactor_dispatch, kvikio.RemoteReactorDispatch):
-            object.__setattr__(
-                self,
-                "kvikio_reactor_dispatch",
-                kvikio.RemoteReactorDispatch[str(self.kvikio_reactor_dispatch).upper()],
-            )
         if not isinstance(self.kvikio_request_ceiling, int):
             raise TypeError("kvikio_request_ceiling must be an int")
         if self.kvikio_request_ceiling < 0:
@@ -1687,17 +1695,6 @@ class ConfigOptions[ExecutorType: (StreamingExecutor, InMemoryExecutor)]:
                             user_executor_options["max_concurrent_io_tasks"]
                         )
                     )
-
-                # Handle dynamic_planning: check user config, then env var
-                user_dynamic_planning = user_executor_options.get(
-                    "dynamic_planning", None
-                )
-                if user_dynamic_planning is None:
-                    env_dynamic_planning = os.environ.get(
-                        "CUDF_POLARS__EXECUTOR__DYNAMIC_PLANNING", "1"
-                    )
-                    if not _bool_converter(env_dynamic_planning):
-                        user_executor_options["dynamic_planning"] = None
 
                 # Handle join_filter_pushdown: check user config, then env var
                 if "join_filter_pushdown" not in user_executor_options:
